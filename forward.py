@@ -21,6 +21,15 @@ STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 BOT = os.environ["BOT_TOKEN"]
 TARGET = os.environ["TARGET_CHAT_ID"]
 SOURCE = int(os.environ["SOURCE_CHAT_ID"])
+ALERT = os.environ.get("ALERT_CHAT_ID", "")
+
+
+def alert(text):
+    if ALERT:
+        try:
+            bot_call("sendMessage", {"chat_id": ALERT, "text": text})
+        except Exception as e:
+            print("alert failed:", e)
 
 
 def bot_call(method, fields, file=None):
@@ -45,14 +54,13 @@ def bot_call(method, fields, file=None):
         return json.load(e)
 
 
-async def main():
-    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+async def run(state):
     last = state.get("last_id")
     client = TelegramClient(StringSession(os.environ["TG_SESSION"]),
                             int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"])
     await client.connect()
     if not await client.is_user_authorized():
-        sys.exit("Session is not authorised: log in again and update TG_SESSION")
+        return "Telegram login expired. Log in again and update the TG_SESSION secret."
     if last is None:
         # first run: start from now, do not copy old history
         latest = await client.get_messages(SOURCE, limit=1)
@@ -60,7 +68,8 @@ async def main():
         json.dump(state, open(STATE, "w"))
         print("initialised at", state["last_id"])
         await client.disconnect()
-        return
+        return None
+    error = None
     msgs = [m async for m in client.iter_messages(SOURCE, min_id=last, reverse=True, limit=50)]
     for m in msgs:
         caption = m.message or ""
@@ -79,11 +88,31 @@ async def main():
             continue
         if not r.get("ok"):
             print("copy failed for", m.id, r.get("description"))
+            error = f"Could not copy post {m.id}: {r.get('description')}"
             break  # keep last_id so it retries next run
         print("copied", m.id)
         state["last_id"] = m.id
     json.dump(state, open(STATE, "w"))
     await client.disconnect()
+    return error
+
+
+async def main():
+    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    try:
+        error = await run(state)
+    except Exception as e:
+        error = f"{type(e).__name__}: {str(e)[:150]}"
+    if error:
+        if not state.get("alerted"):
+            alert("Schedule Falcon problem: " + error)
+            state["alerted"] = True
+        json.dump(state, open(STATE, "w"))
+        sys.exit(1)
+    if state.get("alerted"):
+        alert("Schedule Falcon is working again.")
+        state["alerted"] = False
+        json.dump(state, open(STATE, "w"))
 
 
 asyncio.run(main())
